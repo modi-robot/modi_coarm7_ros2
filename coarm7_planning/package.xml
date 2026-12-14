@@ -2,7 +2,7 @@
 <package format="3">
   <name>coarm7_planning</name><version>0.1.0</version>
   <description>CoArm7 group-aware MoveIt planner: gripper PTP and unchanged arm OMPL.</description>
-  <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Proprietary</license>
+  <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>moveit_core</depend><depend>moveit_msgs</depend><depend>pluginlib</depend><depend>rclcpp</depend>
   <depend>pilz_industrial_motion_planner</depend>

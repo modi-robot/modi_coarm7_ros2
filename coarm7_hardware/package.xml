@@ -2,7 +2,7 @@
 <package format="3">
  <name>coarm7_hardware</name><version>0.1.0</version>
  <description>CoArm7 ros2_control hardware adapter using the public binary CanEvo SDK.</description>
- <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Proprietary</license>
+ <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Apache-2.0</license>
  <buildtool_depend>ament_cmake</buildtool_depend>
  <depend>hardware_interface</depend><depend>pluginlib</depend><depend>rclcpp</depend>
  <depend>rclcpp_lifecycle</depend><depend>yaml-cpp</depend>

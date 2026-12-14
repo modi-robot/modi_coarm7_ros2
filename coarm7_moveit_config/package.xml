@@ -2,7 +2,7 @@
 <package format="3">
   <name>coarm7_moveit_config</name><version>0.1.0</version>
   <description>CoArm7 dual-arm and gripper MoveIt 2 planning configuration.</description>
-  <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Proprietary</license>
+  <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>coarm7_description</depend>
   <depend>moveit_ros_move_group</depend>
