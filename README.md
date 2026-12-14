@@ -2,10 +2,10 @@
   <img src="docs/images/modi.png" alt="墨的智能 MODI" width="300">
 </p>
 
-<h1 align="center">CoArm7 ROS 2</h1>
+<h1 align="center">CoArm7 ROS2</h1>
 
 <p align="center">
-  基于 MoveIt 2 的 CoArm7 双臂与夹爪控制
+  基于 MoveIt2 的 CoArm7 双臂与夹爪控制
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Platform-Linux-fcc624?logo=linux&amp;logoColor=black" alt="Linux">
   <img src="https://img.shields.io/badge/Arch-x86__64%20%7C%20ARM64-5c6bc0" alt="x86_64 and ARM64">
   <img src="https://img.shields.io/badge/ROS%202-Humble-22314e?logo=ros" alt="ROS 2 Humble">
-  <img src="https://img.shields.io/badge/Planning-MoveIt%202-0082c9" alt="MoveIt 2">
+  <img src="https://img.shields.io/badge/Planning-MoveIt%202-0082c9" alt="MoveIt2">
   <img src="https://img.shields.io/badge/CAN-SocketCAN-2e7d32" alt="SocketCAN">
 </p>
 
