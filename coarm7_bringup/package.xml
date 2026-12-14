@@ -2,7 +2,7 @@
 <package format="3">
   <name>coarm7_bringup</name><version>0.1.0</version>
   <description>CoArm7 startup, controller orchestration and local or remote RViz.</description>
-  <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Proprietary</license>
+  <maintainer email="1368405940@qq.com">樊成杰 (Fan Chengjie)</maintainer><license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>coarm7_description</depend>
   <depend>coarm7_moveit_config</depend>

@@ -87,3 +87,9 @@ ros2 run coarm7_bringup start_coarm7.py --mode hardware \
 ```bash
 ros2 run coarm7_bringup start_coarm7.py --mode fake
 ```
+
+## 许可证
+
+除另有声明的第三方内容外，本仓库内容采用 [Apache License 2.0](LICENSE) 许可证。
+
+CanEvo SDK 及其他第三方依赖遵循各自的许可证；本仓库的许可证不改变其授权条款。
