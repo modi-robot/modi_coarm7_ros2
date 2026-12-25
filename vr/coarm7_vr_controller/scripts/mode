@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Transfer both arms together on the offline CoArm7 stack."""
+import argparse
+import time
+import rclpy
+from rclpy.qos import qos_profile_sensor_data
+from controller_manager_msgs.srv import ListControllers, ListHardwareComponents, SwitchController
+from sensor_msgs.msg import JointState
+from vr_teleop_msgs.msg import State
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('mode', choices=['vr', 'moveit'])
+    args = parser.parse_args()
+    rclpy.init()
+    node = rclpy.create_node('coarm7_vr_mode')
+    def call(name, service, req=None):
+        client = node.create_client(service, '/controller_manager/' + name)
+        if not client.wait_for_service(timeout_sec=3.):
+            raise SystemExit('Missing controller manager')
+        # Fast DDS can discover the service before the reply reader. Only
+        # read-only discovery may retry. Never replay a switch request.
+        attempts = 2 if service in (ListHardwareComponents, ListControllers) else 1
+        for _ in range(attempts):
+            result = client.call_async(req or service.Request())
+            rclpy.spin_until_future_complete(node, result, timeout_sec=4.)
+            if result.done():
+                return result.result()
+            result.cancel()
+        raise SystemExit('Controller manager did not respond')
+
+    def active():
+        return {c.name for c in call('list_controllers', ListControllers).controller if c.state == 'active'}
+
+    hw = call('list_hardware_components', ListHardwareComponents).component
+    if len(hw) != 1 or hw[0].name != 'CoArm7HardwareOffline' or hw[0].state.label != 'active':
+        raise SystemExit('An active offline CoArm7 system is required')
+    arms = {'left_arm_controller', 'right_arm_controller'}
+    vr = {'coarm7_vr_controller'}
+    start, stop = (vr, arms) if args.mode == 'vr' else (arms, vr)
+    state = active() & (arms | vr)
+    if state == start:
+        print('Already in', args.mode)
+        return
+    if state != stop:
+        raise SystemExit('Unexpected controller combination')
+    samples = {}
+    def watch(key, data):
+        samples[key] = (time.monotonic(), data)
+    node.create_subscription(State, '/coarm7_vr/state',
+                             lambda m: watch('vr', m), qos_profile_sensor_data)
+    node.create_subscription(JointState, '/joint_states',
+                             lambda m: watch('joint', m), qos_profile_sensor_data)
+    until = time.monotonic() + 3.
+    quiet = None
+    names = {s + '_joint' + str(i) for s in 'LR' for i in range(1, 8)}
+    while time.monotonic() < until:
+        rclpy.spin_once(node, timeout_sec=.04)
+        now = time.monotonic()
+        if 'joint' not in samples or now - samples['joint'][0] > .1:
+            quiet = None
+            continue
+        msg = samples['joint'][1]
+        vel = dict(zip(msg.name, msg.velocity))
+        ok = all(abs(vel.get(j, float('inf'))) < .002 for j in names)
+        if stop == vr:
+            ok = (ok and 'vr' in samples and now - samples['vr'][0] < .1
+                  and not any(samples['vr'][1].tracking))
+        if ok:
+            quiet = quiet or now
+            if now - quiet > .25:
+                break
+        else:
+            quiet = None
+    else:
+        raise SystemExit('Release both grips and stop both arms before switching')
+    req = SwitchController.Request()
+    req.activate_controllers = sorted(start)
+    req.deactivate_controllers = sorted(stop)
+    req.strictness = SwitchController.Request.STRICT
+    req.timeout.sec = 2
+    if not call('switch_controller', SwitchController, req).ok or active() & (arms | vr) != start:
+        raise SystemExit('Switch failed, check controller states')
+    print('Active arm controllers:', ', '.join(sorted(start)))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    finally:
+        if rclpy.ok():
+            rclpy.shutdown()

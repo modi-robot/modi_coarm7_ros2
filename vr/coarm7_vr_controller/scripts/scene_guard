@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Check measured fake state against MoveIt's scene, off the control thread."""
+import signal
+import time
+import rclpy
+from rclpy.signals import SignalHandlerOptions
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import JointState
+from vr_teleop_msgs.msg import State
+from std_msgs.msg import Header
+from moveit_msgs.srv import GetStateValidity
+
+
+class Guard(Node):
+    def __init__(self):
+        super().__init__('coarm7_vr_scene_guard')
+        self.frame = self.declare_parameter('base_frame', 'coarm7_root').value
+        self.pub = self.create_publisher(Header, '/coarm7_vr/scene_check', 1)
+        self.cli = self.create_client(GetStateValidity, '/check_state_validity')
+        self.create_subscription(JointState, '/joint_states', self.update, qos_profile_sensor_data)
+        self.feedback_at = 0.
+        self.create_subscription(State, '/coarm7_vr/state', self.feedback, qos_profile_sensor_data)
+        self.joints = self.pending = None
+        self.good = None
+        self.create_timer(0.04, self.check)
+
+    def feedback(self, _):
+        self.feedback_at = time.monotonic()
+
+    def update(self, data):
+        self.joints = data
+
+    def report(self, valid, stamp, reason=''):
+        if valid != self.good:
+            if valid:
+                self.get_logger().info('Scene valid')
+            else:
+                age_ms = (time.monotonic() - self.sent) * 1000
+                self.get_logger().warning(
+                    f'Scene invalid. Tracking inhibited. {reason}, '
+                    f'request age {age_ms:.1f} ms')
+            self.good = valid
+        self.pub.publish(Header(stamp=stamp, frame_id=self.frame if valid else ''))
+
+    def check(self):
+        if self.pending is not None:
+            if self.pending.done():
+                try:
+                    result = self.pending.result()
+                    reason = 'MoveIt rejected the joint state'
+                    if not result.valid and result.contacts:
+                        contact = result.contacts[0]
+                        reason += f' ({contact.contact_body_1}, {contact.contact_body_2})'
+                    self.report(result.valid, self.stamp, reason)
+                except Exception as error:
+                    self.report(False, self.stamp, f'GetStateValidity failed ({error})')
+                self.pending = None
+            elif time.monotonic() - self.sent > .16:
+                self.pending.cancel()
+                self.pending = None
+                self.report(False, self.stamp, 'GetStateValidity timeout')
+            else:
+                return
+        # No VR commands can run while the trajectory controllers own both arms.
+        if time.monotonic() - self.feedback_at > .10:
+            return
+        if self.joints is None or not self.cli.service_is_ready():
+            return  # the controller independently expires old approvals
+        self.stamp = self.joints.header.stamp
+        req = GetStateValidity.Request()
+        req.robot_state.is_diff = True
+        req.robot_state.joint_state = self.joints
+        self.sent = time.monotonic()
+        self.pending = self.cli.call_async(req)
+
+
+if __name__ == '__main__':
+    # Finish any in-flight subscription before destroying its ROS context.
+    stopping = False
+    def mark_stopping(_signum, _frame):
+        global stopping
+        stopping = True
+
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGINT, mark_stopping)
+    signal.signal(signal.SIGTERM, mark_stopping)
+    node = Guard()
+    try:
+        while rclpy.ok() and not stopping:
+            rclpy.spin_once(node, timeout_sec=.05)
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

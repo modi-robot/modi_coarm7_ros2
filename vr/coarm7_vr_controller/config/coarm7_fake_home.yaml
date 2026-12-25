@@ -1,0 +1,3 @@
+# CoArm7 Fake Hardware only. Thumbstick targets in degrees, J1 through J7.
+left:  [0, -10, 0, -95, 90, 0, 0]
+right: [0,  10, 0,  95, -90, 0, 0]

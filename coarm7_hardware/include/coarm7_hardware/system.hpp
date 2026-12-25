@@ -24,12 +24,16 @@ private:
   void export_effective_limits();
   std::string effective_limits_file_;
   bool fault_reported_ = false;
-  bool next_claims(const std::vector<std::string> &, const std::vector<std::string> &, std::array<bool,kCommands> &) const;
+  bool next_claims(const std::vector<std::string> &, const std::vector<std::string> &, std::array<bool,kCommands> &, bool &next_os) const;
   std::unique_ptr<Engine> engine_;
   std::vector<int> indices_;
   std::vector<double> multipliers_, offsets_, state_position_, state_velocity_;
   std::array<std::string,kCommands> names_;
   std::array<bool,kCommands> claims_{};
+  std::array<AxisConfig,kArms> os_axes_{};
+  bool os_available_ = false, os_claimed_ = false;
+  // This is an exclusive resource. Its numerical value never selects limits.
+  double os_token_ = 0.;
   std::mutex lifecycle_mutex_;
   bool configured_ = false;
 };

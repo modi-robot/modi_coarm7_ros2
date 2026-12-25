@@ -23,6 +23,19 @@ CallbackReturn CoArm7System::on_init(const hardware_interface::HardwareInfo &inf
         throw std::invalid_argument("effective_limits_file must be a fresh absolute session path");
     }
     auto c=Config::load(info.hardware_parameters.at("config_file"));
+    os_available_ = false;
+    os_claimed_ = false;
+    if (!info.gpios.empty()) {
+      const auto &gpio = info.gpios.front();
+      if (info.gpios.size()!=1 || gpio.name!="coarm7_vr" ||
+          !gpio.state_interfaces.empty() || gpio.command_interfaces.size()!=1 ||
+          gpio.command_interfaces[0].name!="os_limits" ||
+          info.name!="CoArm7HardwareOffline" || c.transport!="fake" ||
+          c.commissioning_confirmed || c.period_us!=5000 ||
+          info.hardware_parameters.count("fake_streamed_commands"))
+        throw std::invalid_argument("OS limits require the dedicated 200 Hz uncommissioned Fake Hardware profile");
+      os_available_ = true;
+    }
     const auto model=urdf::parseURDF(info.original_xml);
     if (!model) throw std::invalid_argument("valid original URDF is required for arm position bounds");
     for (auto &axis:c.axes) {
@@ -35,6 +48,16 @@ CallbackReturn CoArm7System::on_init(const hardware_interface::HardwareInfo &inf
       axis.upper=joint->limits->upper;
     }
     c.validate();
+    if (os_available_) {
+      os_axes_=c.axes;
+      for (auto &axis : os_axes_) {
+        const double speed=model->getJoint(axis.name)->limits->velocity;
+        if (!std::isfinite(speed) || speed<=0.)
+          throw std::invalid_argument("Invalid URDF velocity limit: "+axis.name);
+        axis.max_velocity=speed;
+        axis.max_acceleration=51.8362787842;  // CoArm7 OS profile, rad/s^2
+      }
+    }
     for(std::size_t i=0;i<kArms;++i) names_[i]=c.axes[i].name;
     for(std::size_t i=0;i<kGrippers;++i) names_[kArms+i]=c.grippers[i].name;
     engine_=std::make_unique<Engine>(c,make_transport(c));
@@ -94,7 +117,7 @@ CallbackReturn CoArm7System::on_configure(const rclcpp_lifecycle::State &) {
 }
 CallbackReturn CoArm7System::on_activate(const rclcpp_lifecycle::State &) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  claims_.fill(false);
+  claims_.fill(false); os_claimed_=false; os_token_=0.;
   if (!engine_) return CallbackReturn::ERROR;
   if (engine_->activate(monotonic_now_ns())) return CallbackReturn::SUCCESS;
   const auto detail=engine_->fault_detail();
@@ -103,14 +126,14 @@ CallbackReturn CoArm7System::on_activate(const rclcpp_lifecycle::State &) {
   return CallbackReturn::ERROR;
 }
 CallbackReturn CoArm7System::on_deactivate(const rclcpp_lifecycle::State &) {
-  std::lock_guard<std::mutex> lock(lifecycle_mutex_); claims_.fill(false);
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_); claims_.fill(false); os_claimed_=false; os_token_=0.;
   return !engine_||engine_->deactivate()?CallbackReturn::SUCCESS:CallbackReturn::ERROR;
 }
 CallbackReturn CoArm7System::on_cleanup(const rclcpp_lifecycle::State &) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
   bool stopped=true;
   if(engine_) { stopped=engine_->deactivate(); engine_->cleanup(); }
-  configured_=false; claims_.fill(false);
+  configured_=false; claims_.fill(false); os_claimed_=false; os_token_=0.;
   if (!effective_limits_file_.empty()) {
     std::error_code ignored; std::filesystem::remove(effective_limits_file_,ignored);
   }
@@ -137,6 +160,7 @@ std::vector<hardware_interface::CommandInterface> CoArm7System::export_command_i
     result.emplace_back(names_[kArms+i],"goal_id",&engine_->gripper_goal_ids()[i]);
     result.emplace_back(names_[kArms+i],"stop_id",&engine_->gripper_stop_ids()[i]);
   }
+  if (os_available_) result.emplace_back("coarm7_vr","os_limits",&os_token_);
   return result;
 }
 return_type CoArm7System::read(const rclcpp::Time &,const rclcpp::Duration &) {
@@ -156,7 +180,7 @@ return_type CoArm7System::read(const rclcpp::Time &,const rclcpp::Duration &) {
 return_type CoArm7System::write(const rclcpp::Time &,const rclcpp::Duration &) {
   std::unique_lock<std::mutex> lock(lifecycle_mutex_,std::try_to_lock);
   if(!lock.owns_lock()||!configured_) return return_type::OK;
-  if (engine_->write()) return return_type::OK;
+  if (engine_->write(os_claimed_ ? &os_axes_ : nullptr)) return return_type::OK;
   report_fault_once("write");
   return return_type::ERROR;
 }
@@ -196,8 +220,34 @@ void CoArm7System::export_effective_limits() {
   }
   RCLCPP_INFO(rclcpp::get_logger("coarm7_hardware"),"Effective planning limits exported after configure: %s",effective_limits_file_.c_str());
 }
-bool CoArm7System::next_claims(const std::vector<std::string> &start,const std::vector<std::string> &stop,std::array<bool,kCommands> &next) const {
+bool CoArm7System::next_claims(const std::vector<std::string> &start,const std::vector<std::string> &stop,
+                               std::array<bool,kCommands> &next, bool &next_os) const {
   next=claims_;
+  next_os=os_claimed_;
+  // The token and all arm position interfaces must change owner in the
+  // same switch. A gripper-only operation may leave VR ownership unchanged.
+  constexpr auto token="coarm7_vr/os_limits";
+  const auto enter=std::count(start.begin(),start.end(),token);
+  const auto leave=std::count(stop.begin(),stop.end(),token);
+  if (enter+leave>1 || (enter && (!os_available_ || os_claimed_)) ||
+      (leave && !os_claimed_)) return false;
+  if (os_available_) {
+    for (const auto *keys : {&start,&stop})
+      for (const auto &key : *keys)
+        if (key.rfind("coarm7_vr/",0)==0 && key!=token) return false;
+    for (std::size_t i=0;i<kArms;++i) {
+      const auto key=names_[i]+"/position";
+      const auto begins=std::count(start.begin(),start.end(),key);
+      const auto ends=std::count(stop.begin(),stop.end(),key);
+      if (begins>1 || ends>1 || (ends && !claims_[i]) ||
+          (begins && claims_[i] && !ends)) return false;
+      if (enter && !begins) return false;
+      if (leave && !ends) return false;
+      if (os_claimed_ && !leave && (begins || ends)) return false;
+    }
+    if (enter) next_os=true;
+    if (leave) next_os=false;
+  }
   // Endpoint position/goal/stop interfaces must be claimed as one unit.
   for (const auto *keys : {&start,&stop}) for(std::size_t i=kArms;i<kCommands;++i) {
     int count=0;
@@ -223,12 +273,17 @@ bool CoArm7System::next_claims(const std::vector<std::string> &start,const std::
 }
 return_type CoArm7System::prepare_command_mode_switch(const std::vector<std::string> &start,const std::vector<std::string> &stop) {
   std::array<bool,kCommands> next{};
-  return next_claims(start,stop,next)?return_type::OK:return_type::ERROR;
+  bool next_os=false;
+  return next_claims(start,stop,next,next_os)?return_type::OK:return_type::ERROR;
 }
 return_type CoArm7System::perform_command_mode_switch(const std::vector<std::string> &start,const std::vector<std::string> &stop) {
   std::array<bool,kCommands> next{};
-  if(!next_claims(start,stop,next)||!engine_->set_claims(next)) return return_type::ERROR;
-  claims_=next; return return_type::OK;
+  bool next_os=false;
+  if(!next_claims(start,stop,next,next_os) ||
+     !engine_->set_claims(next, next_os!=os_claimed_)) return return_type::ERROR;
+  claims_=next;
+  os_claimed_=next_os;
+  return return_type::OK;
 }
 }
 PLUGINLIB_EXPORT_CLASS(coarm7_hardware::CoArm7System, hardware_interface::SystemInterface)

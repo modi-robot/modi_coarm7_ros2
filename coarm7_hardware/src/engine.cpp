@@ -179,11 +179,39 @@ std::string Engine::fault_detail() const {
          << " checked_ns=" << feedback.checked_ns << " received_ns=" << feedback.received_ns;
   return detail.str();
 }
-bool Engine::write() {
+namespace {
+// A sampled position along a continuous trajectory is not a new point-to-point
+// destination. Track it exactly only if the next step is feasible and the axis
+// still has room to brake before its hard stop. Legacy profiles can fall
+// back to point-to-point motion. OS samples must be executed as a batch.
+// The continuous stopping distance bounds the remaining discrete braking steps
+// (the candidate sample has already been included in the position).
+bool accept_stream_sample(const AxisConfig &axis, double target, double dt,
+                          double &position, double &velocity, double tol) noexcept {
+  const double v = (target - position) / dt;
+  if (!std::isfinite(v) || std::abs(v) > axis.max_velocity + tol ||
+      std::abs(v - velocity) > axis.max_acceleration * dt + tol) return false;
+  const double room = v >= 0. ? axis.upper - target : target - axis.lower;
+  if (room < v * v / (2. * axis.max_acceleration)) return false;
+  position = target;
+  velocity = v;
+  return true;
+}
+}  // namespace
+
+bool Engine::write() { return write(nullptr); }
+bool Engine::write(const std::array<AxisConfig, kArms> *vr_axes) {
   if (!configured_ || fault_ != Fault::none) return false;
   if (!active_) return true;
+  if (vr_axes && (config_.transport != "fake" || config_.commissioning_confirmed ||
+                  config_.period_us != 5000 ||
+                  transport_->limits_axis_steps() ||
+                  !std::all_of(claimed_.begin(), claimed_.begin()+kArms, [](bool v){ return v; })))
+    return trip(Fault::mode);
+  const auto &axes = vr_axes ? *vr_axes : config_.axes;
   const double dt = config_.period_us/1e6;
   Positions next = sent_;
+  auto next_velocity = sent_velocity_;
   // Validate every desired target before sending any axis of this cycle.
   for (std::size_t i = 0; i < kCommands; ++i) {
     const double q = claimed_[i] ? command_[i] : sent_[i];
@@ -193,10 +221,16 @@ bool Engine::write() {
       return trip(Fault::command,i,!std::isfinite(q) ? "nonfinite position target" : "position target outside effective bounds");
   }
   for (std::size_t i = 0; i < kCommands; ++i) {
-    if (!claimed_[i]) { sent_velocity_[i] = 0; continue; }
+    if (!claimed_[i]) { next_velocity[i] = 0; continue; }
     if (i < kArms) {
-      if (transport_->limits_axis_steps()) next[i] = command_[i];
-      else if (!advance_axis(config_.axes[i],command_[i],dt,next[i],sent_velocity_[i]))
+      if (vr_axes) {
+        // Validate the stream as a batch. A rejected axis cannot send a
+        // partial command or fall back to an earlier reference.
+        constexpr double dik_tolerance = 1e-9;
+        if (!accept_stream_sample(axes[i],command_[i],dt,next[i],next_velocity[i],dik_tolerance))
+          return trip(Fault::command,i,"infeasible OS stream sample");
+      } else if (transport_->limits_axis_steps()) next[i] = command_[i];
+      else if (!advance_axis(axes[i],command_[i],dt,next[i],next_velocity[i]))
         return trip(Fault::command,i,"bounded joint step would leave effective limits");
     } else {
       // EG2 executes an endpoint internally; do not stream interpolated openings.
@@ -218,13 +252,19 @@ bool Engine::write() {
   transport_->gripper_requests(goals,stops);
   if (!transport_->send(next, raw, gripper_claims)) return trip(Fault::transport);
   sent_ = next;
+  sent_velocity_ = next_velocity;
   return true;
 }
 bool Engine::set_claims(const std::array<bool, kCommands> &c) {
+  return set_claims(c,false);
+}
+bool Engine::set_claims(const std::array<bool, kCommands> &c, bool reseed_arms) {
   if (!active_ || fault_ != Fault::none) return false;
   for (std::size_t i=0;i<kGrippers;++i)
     if (c[kArms+i] && !config_.gripper_commands_enabled()) return false;
-  for (std::size_t i = 0; i < kCommands; ++i) if (claimed_[i] != c[i]) {
+  // A handover between VR and the two trajectory controllers can keep all
+  // position claims set. Do not carry the outgoing command or velocity across.
+  for (std::size_t i = 0; i < kCommands; ++i) if (claimed_[i] != c[i] || (reseed_arms && i<kArms)) {
     command_[i] = sent_[i] = position_[i]; sent_velocity_[i] = 0;
   }
   claimed_ = c; return true;

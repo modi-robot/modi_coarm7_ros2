@@ -130,3 +130,159 @@ TEST(System, UrdfOverridesYamlPositionBoundsAndIsRequired) {
   h=info(); h.original_xml.clear(); CoArm7System missing;
   EXPECT_EQ(missing.on_init(h),CallbackReturn::ERROR);
 }
+
+namespace {
+hardware_interface::HardwareInfo os_fake_info() {
+  auto h = info();
+  h.name = "CoArm7HardwareOffline";
+  hardware_interface::ComponentInfo gpio;
+  gpio.name = "coarm7_vr";
+  gpio.type = "gpio";
+  hardware_interface::InterfaceInfo token{};
+  token.name = "os_limits";
+  gpio.command_interfaces.push_back(token);
+  h.gpios.push_back(gpio);
+  return h;
+}
+
+TEST(System, OsLimitsRejectOtherProfilesAndMalformedResources) {
+  auto reject=[](const hardware_interface::HardwareInfo &h) {
+    CoArm7System s;
+    EXPECT_EQ(s.on_init(h),CallbackReturn::ERROR);
+  };
+  auto h=os_fake_info();
+  h.name="CoArm7Hardware";
+  reject(h);
+  h=os_fake_info();
+  h.hardware_parameters["fake_streamed_commands"]="true";
+  reject(h);
+  h=os_fake_info();
+  h.gpios[0].command_interfaces[0].name="other";
+  reject(h);
+  h=os_fake_info();
+  h.gpios[0].state_interfaces=h.gpios[0].command_interfaces;
+  reject(h);
+  h=os_fake_info();
+  h.gpios.push_back(h.gpios.front());
+  reject(h);
+  h=os_fake_info();
+  h.original_xml.replace(h.original_xml.find("velocity='1'"),12,"velocity='0'");
+  reject(h);
+  CoArm7System legacy;
+  ASSERT_EQ(legacy.on_init(info()),CallbackReturn::SUCCESS);
+  EXPECT_EQ(legacy.export_command_interfaces().size(),20u);
+  EXPECT_EQ(legacy.prepare_command_mode_switch({"coarm7_vr/os_limits"},{}),return_type::ERROR);
+}
+
+TEST(System, OsStreamRejectsEntireBatchAndLatchesOnSpeedOrAccelerationViolation) {
+  constexpr double dt=.005;
+  constexpr double dv=51.8362787842*dt;
+  for (bool speed_violation : {false,true}) {
+    SCOPED_TRACE(speed_violation);
+    CoArm7System s;
+    rclcpp_lifecycle::State state;
+    ASSERT_EQ(s.on_init(os_fake_info()),CallbackReturn::SUCCESS);
+    auto commands=s.export_command_interfaces();
+    auto feedback=s.export_state_interfaces();
+    ASSERT_EQ(s.on_configure(state),CallbackReturn::SUCCESS);
+    ASSERT_EQ(s.on_activate(state),CallbackReturn::SUCCESS);
+    std::vector<std::string> vr;
+    for (std::size_t i=0;i<kArms;++i) vr.push_back(commands[i].get_name());
+    vr.push_back(commands.back().get_name());
+    ASSERT_EQ(s.perform_command_mode_switch(vr,{}),return_type::OK);
+    const auto stamp=rclcpp::Time(0);
+    const auto period=rclcpp::Duration::from_seconds(dt);
+    const auto read=[&] { return s.read(stamp,period); };
+    const auto write=[&] { return s.write(stamp,period); };
+    ASSERT_EQ(read(),return_type::OK);
+    // Inside DIK's 1e-9 tolerance, outside the legacy 1e-10 tolerance.
+    double right=feedback[14].get_value(), v=0.;
+    for (int i=0;i<(speed_violation ? 3 : 1);++i) {
+      v+=dv+5e-10;
+      right+=v*dt;
+      commands[7].set_value(right);
+      ASSERT_EQ(write(),return_type::OK);
+      ASSERT_EQ(read(),return_type::OK);
+      EXPECT_NEAR(feedback[14].get_value(),right,1e-12);
+    }
+    const double left=feedback[0].get_value();
+    // The left sample is valid. The right violates only the selected bound
+    // (the fixture URDF gives every arm joint a speed limit of 1 rad/s).
+    commands[0].set_value(left+.001);
+    commands[7].set_value(right+dt*(speed_violation ? 1.+2e-9 : v+dv+2e-9));
+    testing::internal::CaptureStderr();
+    const auto result=write();
+    const auto diagnostic=testing::internal::GetCapturedStderr();
+    EXPECT_EQ(result,return_type::ERROR);
+    EXPECT_NE(diagnostic.find("infeasible OS stream sample"),std::string::npos);
+    EXPECT_NE(diagnostic.find("joint=R_joint1"),std::string::npos);
+    EXPECT_NE(diagnostic.find("stop_submitted_at_check=true"),std::string::npos);
+    commands[7].set_value(right+v*dt);
+    EXPECT_EQ(write(),return_type::ERROR);
+    EXPECT_EQ(read(),return_type::ERROR);
+    EXPECT_DOUBLE_EQ(feedback[0].get_value(),left);
+    EXPECT_NEAR(feedback[14].get_value(),right,1e-12);
+    EXPECT_EQ(s.on_error(state),CallbackReturn::SUCCESS);
+  }
+}
+
+TEST(System, OsTokenRequiresBothArmsAndSwitchRestoresNormalLimits) {
+  CoArm7System s;
+  rclcpp_lifecycle::State state;
+  ASSERT_EQ(s.on_init(os_fake_info()),CallbackReturn::SUCCESS);
+  auto commands=s.export_command_interfaces();
+  auto feedback=s.export_state_interfaces();
+  ASSERT_EQ(commands.size(),21u);
+  ASSERT_EQ(commands.back().get_name(),"coarm7_vr/os_limits");
+  ASSERT_EQ(s.on_configure(state),CallbackReturn::SUCCESS);
+  ASSERT_EQ(s.on_activate(state),CallbackReturn::SUCCESS);
+  const std::string token=commands.back().get_name();
+  std::vector<std::string> arms;
+  for (std::size_t i=0;i<kArms;++i) arms.push_back(commands[i].get_name());
+  auto vr=arms;
+  vr.push_back(token);
+  auto partial=vr;
+  partial.erase(partial.begin());
+  auto duplicate=vr;
+  duplicate.push_back(arms.front());
+  EXPECT_EQ(s.prepare_command_mode_switch(partial,{}),return_type::ERROR);
+  EXPECT_EQ(s.perform_command_mode_switch(duplicate,{}),return_type::ERROR);
+  EXPECT_EQ(s.perform_command_mode_switch({token},{}),return_type::ERROR);
+  EXPECT_EQ(s.perform_command_mode_switch({},vr),return_type::ERROR);
+  ASSERT_EQ(s.prepare_command_mode_switch(vr,{}),return_type::OK);
+  ASSERT_EQ(s.perform_command_mode_switch(vr,{}),return_type::OK);
+  EXPECT_EQ(s.perform_command_mode_switch({},{token}),return_type::ERROR);
+  EXPECT_EQ(s.perform_command_mode_switch(arms,arms),return_type::ERROR);
+  EXPECT_EQ(s.perform_command_mode_switch({},partial),return_type::ERROR);
+  EXPECT_EQ(s.prepare_command_mode_switch(vr,vr),return_type::ERROR);
+  const std::vector<std::string> grip={commands[14].get_name(),commands[16].get_name(),commands[17].get_name()};
+  EXPECT_EQ(s.perform_command_mode_switch(grip,{}),return_type::OK);
+
+  const auto t=rclcpp::Time(0);
+  const auto dt=rclcpp::Duration::from_seconds(.005);
+  auto cycle=[&] {
+    return s.write(t,dt)==return_type::OK && s.read(t,dt)==return_type::OK;
+  };
+  commands.back().set_value(0.);
+  commands[0].set_value(.001);
+  commands[7].set_value(-.001);
+  ASSERT_TRUE(cycle());
+  EXPECT_NEAR(feedback[0].get_value(),.001,1.e-12);
+  EXPECT_NEAR(feedback[14].get_value(),-.001,1.e-12);
+  ASSERT_TRUE(cycle());  // Decelerate to zero for the handover.
+  commands[0].set_value(.5);
+  ASSERT_EQ(s.prepare_command_mode_switch(arms,vr),return_type::OK);
+  ASSERT_EQ(s.perform_command_mode_switch(arms,vr),return_type::OK);
+  EXPECT_NEAR(commands[0].get_value(),.001,1.e-12);
+  commands.back().set_value(1.);  // A scalar write cannot re-enable the profile.
+  commands[0].set_value(.00104);
+  ASSERT_TRUE(cycle());
+  // Original non-streamed advance_axis, 2 rad/s^2 and 5 ms.
+  EXPECT_NEAR(feedback[0].get_value(),.001+.005*(std::sqrt(.00026)-.01),1.e-12);
+  EXPECT_EQ(s.perform_command_mode_switch(vr,{}),return_type::ERROR);
+  ASSERT_EQ(s.perform_command_mode_switch(vr,arms),return_type::OK);
+  EXPECT_EQ(s.perform_command_mode_switch({},vr),return_type::OK);
+  EXPECT_EQ(s.on_deactivate(state),CallbackReturn::SUCCESS);
+  EXPECT_EQ(s.on_cleanup(state),CallbackReturn::SUCCESS);
+}
+}  // namespace

@@ -1,0 +1,23 @@
+# ROS teleoperation contract for the two-arm controller.
+# Joint order is checked against State before a grip can start.
+model: coarm7
+frame: coarm7_root
+controller_manager: /controller_manager
+frequency_hz: 200
+fake:
+  hardware: CoArm7HardwareOffline
+  target: /coarm7_vr/target
+  state: /coarm7_vr/state
+arms:
+  - hand: left
+    name: left_arm
+    joints: [L_joint1, L_joint2, L_joint3, L_joint4, L_joint5, L_joint6, L_joint7]
+    tcp: {fake: L_4C2_ee_link_4}
+    home_deg: [0, -46, 0, -60, 90, 0, 0]
+    gripper: {action: /left_gripper_controller/gripper_cmd, open: 0, closed: 0.864}
+  - hand: right
+    name: right_arm
+    joints: [R_joint1, R_joint2, R_joint3, R_joint4, R_joint5, R_joint6, R_joint7]
+    tcp: {fake: R_4C2_ee_link_4}
+    home_deg: [0, 46, 0, 60, -90, 0, 0]
+    gripper: {action: /right_gripper_controller/gripper_cmd, open: 0, closed: 0.864}

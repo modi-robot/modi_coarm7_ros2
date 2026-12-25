@@ -19,7 +19,8 @@ CONTROLLERS = (
 
 
 def control_nodes(robot, controllers_file, *, start_unconfigured=False, control_cpu=None,
-                  remote_env=None, hardware_component=HARDWARE_COMPONENT):
+                  remote_env=None, hardware_component=HARDWARE_COMPONENT,
+                  controllers=CONTROLLERS):
     remote_env = remote_env or {}
     parameters = [robot, str(controllers_file)]
     if start_unconfigured:
@@ -41,7 +42,7 @@ def control_nodes(robot, controllers_file, *, start_unconfigured=False, control_
     if not start_unconfigured:
         nodes.extend(Node(package='controller_manager', executable='spawner', arguments=[
             name, '--controller-manager', '/controller_manager', '--controller-manager-timeout', '60'])
-            for name in CONTROLLERS)
+            for name in controllers)
     return nodes
 
 

@@ -154,6 +154,10 @@ public:
   bool stop_delivery_ok() const { return stop_delivery_ok_; }
   const Config &config() const { return config_; }
 private:
+  // The alternate axis table belongs to the offline ros2_control component.
+  friend class CoArm7System;
+  bool write(const std::array<AxisConfig, kArms> *vr_axes);
+  bool set_claims(const std::array<bool, kCommands> &claims, bool reseed_arms);
   bool accept_feedback(int64_t now);
   bool trip(Fault reason, std::size_t index = kCommands, const char *cause = nullptr,
             int64_t feedback_checked_ns = 0);
